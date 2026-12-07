@@ -4,7 +4,7 @@ const { Pool } = require("pg");
 const bcrypt = require("bcryptjs");
 const session = require("express-session");
 const PgSession = require("connect-pg-simple")(session);
-
+const multer = require("multer");
 const app = express();
 const PORT = process.env.PORT || 5001;
 
@@ -39,7 +39,28 @@ app.use(session({
         maxAge: 8 * 60 * 60 * 1000
     }
 }));
+const templateUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: 10 * 1024 * 1024,
+        files: 1
+    },
+    fileFilter: (req, file, cb) => {
+        const ext = path.extname(file.originalname).toLowerCase();
 
+        const valid =
+            (ext === ".docx" &&
+             file.mimetype === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") ||
+            (ext === ".pdf" &&
+             file.mimetype === "application/pdf");
+
+        if (!valid) {
+            return cb(new Error("Only Word (.docx) and PDF files are allowed."));
+        }
+
+        cb(null, true);
+    }
+});
 app.get("/", (req, res) => {
     res.sendFile(path.join(__dirname, "index.html"));
 });
@@ -97,7 +118,23 @@ async function initializeDatabase() {
             )
         )
     `);
+    // Private report templates for each organization.
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS organization_report_templates (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            organization_id BIGINT NOT NULL
+                REFERENCES organizations(id) ON DELETE CASCADE,
+            template_name VARCHAR(120) NOT NULL,
+            original_file_name VARCHAR(255) NOT NULL,
+            file_type VARCHAR(10) NOT NULL
+                CHECK (file_type IN ('docx', 'pdf')),
+            mime_type VARCHAR(100) NOT NULL,
+            file_data BYTEA NOT NULL,
+            uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    `);
 
+    console.log("Organization report templates table is ready.");
         console.log("Student and report tables are ready.");
 }
 app.get("/api/health", async (req, res) => {
@@ -425,6 +462,168 @@ app.post("/api/students", async (req, res) => {
 
         return res.status(500).json({
             error: "Could not add student."
+        });
+    }
+});
+// Upload a private report template for the signed-in organization.
+app.post("/api/report-templates", (req, res) => {
+    const organizationId = req.session.organizationId;
+
+    if (!organizationId) {
+        return res.status(401).json({
+            error: "Please log in first."
+        });
+    }
+
+    templateUpload.single("template")(req, res, async (uploadError) => {
+        if (uploadError) {
+            return res.status(400).json({
+                error: uploadError.message
+            });
+        }
+
+        if (!req.file) {
+            return res.status(400).json({
+                error: "Please select a Word or PDF template."
+            });
+        }
+
+        try {
+            const extension = path.extname(req.file.originalname)
+                .toLowerCase()
+                .slice(1);
+
+            const originalFileName = req.file.originalname
+                .replace(/^.*[\\/]/, "")
+                .slice(0, 255);
+
+            const templateName = path.basename(
+                originalFileName,
+                path.extname(originalFileName)
+            ).slice(0, 120);
+
+            const result = await pool.query(
+                `INSERT INTO organization_report_templates
+                    (
+                        organization_id,
+                        template_name,
+                        original_file_name,
+                        file_type,
+                        mime_type,
+                        file_data
+                    )
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 RETURNING id, template_name,
+                           original_file_name, file_type, uploaded_at`,
+                [
+                    organizationId,
+                    templateName,
+                    originalFileName,
+                    extension,
+                    req.file.mimetype,
+                    req.file.buffer
+                ]
+            );
+
+            return res.status(201).json({
+                message: "Report template uploaded successfully.",
+                template: result.rows[0]
+            });
+
+        } catch (error) {
+            console.error("Template upload failed:", error.message);
+
+            return res.status(500).json({
+                error: "Could not save the report template."
+            });
+        }
+    });
+});
+// List templates belonging only to the signed-in organization.
+app.get("/api/report-templates", async (req, res) => {
+    try {
+        const organizationId = req.session.organizationId;
+
+        if (!organizationId) {
+            return res.status(401).json({
+                error: "Please log in first."
+            });
+        }
+
+        const result = await pool.query(
+            `SELECT id, template_name, original_file_name,
+                    file_type, uploaded_at
+             FROM organization_report_templates
+             WHERE organization_id = $1
+             ORDER BY uploaded_at DESC`,
+            [organizationId]
+        );
+
+        return res.json({
+            templates: result.rows
+        });
+
+    } catch (error) {
+        console.error("Loading templates failed:", error.message);
+
+        return res.status(500).json({
+            error: "Could not load report templates."
+        });
+    }
+});
+
+
+// Download a template owned by the signed-in organization.
+app.get("/api/report-templates/:id/download", async (req, res) => {
+    try {
+        const organizationId = req.session.organizationId;
+        const templateId = Number(req.params.id);
+
+        if (!organizationId) {
+            return res.status(401).json({
+                error: "Please log in first."
+            });
+        }
+
+        if (!Number.isSafeInteger(templateId) || templateId < 1) {
+            return res.status(400).json({
+                error: "Invalid template ID."
+            });
+        }
+
+        const result = await pool.query(
+            `SELECT original_file_name, mime_type, file_data
+             FROM organization_report_templates
+             WHERE id = $1 AND organization_id = $2`,
+            [templateId, organizationId]
+        );
+
+        if (result.rows.length === 0) {
+            return res.status(404).json({
+                error: "Template not found."
+            });
+        }
+
+        const template = result.rows[0];
+
+        const safeName = template.original_file_name
+            .replace(/[\r\n"\\/]/g, "_")
+            .replace(/[^\x20-\x7E]/g, "_");
+
+        res.setHeader("Content-Type", template.mime_type);
+        res.setHeader(
+            "Content-Disposition",
+            `attachment; filename="${safeName}"`
+        );
+        res.setHeader("Cache-Control", "private, no-store");
+
+        return res.send(template.file_data);
+
+    } catch (error) {
+        console.error("Template download failed:", error.message);
+
+        return res.status(500).json({
+            error: "Could not download the report template."
         });
     }
 });

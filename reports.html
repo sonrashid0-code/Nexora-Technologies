@@ -441,7 +441,46 @@
 
         </form>
     </section>
+    <section class="panel">
+        <h2>School Report Templates</h2>
 
+        <p class="muted">
+            Upload your school's existing report-card design.
+            Nexora will keep it private to your organization.
+        </p>
+
+        <form id="templateUploadForm">
+            <div>
+                <label for="templateFile">
+                    Choose your school report template
+                </label>
+
+                <input
+                    id="templateFile"
+                    type="file"
+                    accept=".docx,.pdf"
+                    required
+                >
+            </div>
+
+            <p class="muted">
+                Supported formats: Word (.docx) and PDF (.pdf).
+                Maximum size: 10 MB.
+            </p>
+
+            <button class="primary" type="submit" id="templateUploadButton">
+                Upload School Template
+            </button>
+
+            <div id="templateMessage" role="status" aria-live="polite"></div>
+        </form>
+
+        <h2 style="margin-top:25px;">My Uploaded Templates</h2>
+
+        <div id="templateList">
+            <p class="muted">Loading templates...</p>
+        </div>
+    </section>
     <section class="panel">
         <h2>Saved reports</h2>
 
@@ -825,13 +864,128 @@
         async () => {
             try {
                 await loadReports();
+                await loadTemplates();
             } catch (error) {
                 emptyReports.hidden = false;
                 emptyReports.textContent = error.message;
             }
         }
     );
+// Load templates belonging to the signed-in school.
+async function loadTemplates() {
+    const templateList = document.getElementById("templateList");
 
+    templateList.textContent = "Loading templates...";
+
+    try {
+        const response = await fetch("/api/report-templates", {
+            credentials: "same-origin",
+            cache: "no-store"
+        });
+
+        if (response.status === 401) {
+            window.location.replace("/login.html");
+            return;
+        }
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || "Could not load templates.");
+        }
+
+        templateList.replaceChildren();
+
+        if (!data.templates || data.templates.length === 0) {
+            templateList.textContent = "No school templates uploaded yet.";
+            return;
+        }
+
+        data.templates.forEach((template) => {
+            const item = document.createElement("div");
+            item.style.cssText =
+                "display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 0;border-bottom:1px solid #303756;";
+
+            const name = document.createElement("span");
+            name.textContent =
+                template.template_name + " (" +
+                template.file_type.toUpperCase() + ")";
+
+            const download = document.createElement("a");
+            download.href =
+                "/api/report-templates/" +
+                encodeURIComponent(template.id) +
+                "/download";
+            download.textContent = "Download";
+            download.className = "back-link";
+
+            item.append(name, download);
+            templateList.appendChild(item);
+        });
+
+    } catch (error) {
+        templateList.textContent = error.message;
+    }
+}
+
+
+// Upload a school's report template.
+document.getElementById("templateUploadForm").addEventListener(
+    "submit",
+    async (event) => {
+        event.preventDefault();
+
+        const fileInput = document.getElementById("templateFile");
+        const uploadButton = document.getElementById("templateUploadButton");
+        const templateMessage = document.getElementById("templateMessage");
+
+        if (!fileInput.files.length) {
+            templateMessage.textContent = "Please select a file.";
+            return;
+        }
+
+        const formData = new FormData();
+        formData.append("template", fileInput.files[0]);
+
+        uploadButton.disabled = true;
+        uploadButton.textContent = "Uploading...";
+        templateMessage.textContent = "";
+
+        try {
+            const response = await fetch("/api/report-templates", {
+                method: "POST",
+                credentials: "same-origin",
+                body: formData
+            });
+
+            const data = await response.json();
+
+            if (response.status === 401) {
+                window.location.replace("/login.html");
+                return;
+            }
+
+            if (!response.ok) {
+                throw new Error(data.error || "Upload failed.");
+            }
+
+            templateMessage.textContent =
+                "School template uploaded successfully.";
+            templateMessage.className = "success";
+
+            document.getElementById("templateUploadForm").reset();
+
+            await loadTemplates();
+
+        } catch (error) {
+            templateMessage.textContent = error.message;
+            templateMessage.className = "error";
+        } finally {
+            uploadButton.disabled = false;
+            uploadButton.textContent = "Upload School Template";
+        }
+    }
+);
     async function startPage() {
         try {
             const accountReady = await checkAccount();
